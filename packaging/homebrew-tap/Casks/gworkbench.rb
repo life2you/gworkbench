@@ -1,13 +1,13 @@
 cask "gworkbench" do
-  version "0.3.2"
+  version "0.3.3"
 
   on_arm do
-    sha256 "ced9a4c25978fe5823b22ef0de945ac4f1011f7a013bfe83ffb791b0c99bacfa"
+    sha256 "cb83c0ac8634ec3ffd5ff4528e66e0886531c3c2c76e8e17206d45733e9caf20"
     url "https://github.com/life2you/gworkbench/releases/download/v#{version}/GWorkbench-macos-arm64-v#{version}.zip"
   end
 
   on_intel do
-    sha256 "678b23989ebdca9fc51f8dd019837bf8c71aa720ba71555ead8bdc40a8e21ffb"
+    sha256 "b6c5c9e889136ef75d6e51d6915afb3a1692bc041bb4433b44b729aa2209085c"
     url "https://github.com/life2you/gworkbench/releases/download/v#{version}/GWorkbench-macos-x86_64-v#{version}.zip"
   end
 
