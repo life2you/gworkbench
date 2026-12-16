@@ -84,9 +84,18 @@ struct BranchSyncView: View {
     }
 
     private var visualPipelineSummaryCard: some View {
-        let sourceText = appModel.localOperationMode.requiresSourceBranch
-            ? (appModel.localOperationSourceBranch.isEmpty ? "未选择" : appModel.localOperationSourceBranch)
-            : "各环境远端基线"
+        let sourceText: String = {
+            guard appModel.localOperationMode.requiresSourceBranch else {
+                return "各环境远端基线"
+            }
+            guard !appModel.localOperationSourceBranch.isEmpty else {
+                return "未选择"
+            }
+            if appModel.selectedLocalSourceBranchOption?.isRemoteOnly == true {
+                return "origin/\(appModel.localOperationSourceBranch)"
+            }
+            return appModel.localOperationSourceBranch
+        }()
         let middleText = appModel.activeWorkspace?.mergeBranchMiddle.trimmedNonEmpty ?? appModel.appConfig?.mergeBranchMiddle.trimmedNonEmpty ?? "sync"
         let targets = appModel.resolvedLocalOperationTargets
         let targetsText = targets.isEmpty ? "未选择" : targets.joined(separator: ", ")
@@ -158,7 +167,7 @@ struct BranchSyncView: View {
                     Spacer()
                     StatusPill(title: "轻量合流", tint: .purple)
                 }
-                Text("选择本地源分支后，可快捷合入 main 或自定义目标分支；遇到冲突时同样支持一键拉起 Rebased 解决。")
+                Text("选择本地或远端源分支后，可快捷合入 main 或自定义目标分支；遇到冲突时同样支持一键拉起 Rebased 解决。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
@@ -219,7 +228,7 @@ struct BranchSyncView: View {
                         Image(systemName: "magnifyingglass")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextField("筛选或搜索本地源分支...", text: localBranchSearchBinding)
+                        TextField("筛选或搜索本地 / 远端源分支...", text: localBranchSearchBinding)
                             .textFieldStyle(.plain)
                             .font(.system(.body, design: .monospaced))
                         if !appModel.localBranchSearchText.isEmpty {
@@ -242,6 +251,26 @@ struct BranchSyncView: View {
                             .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
                     )
 
+                    Button {
+                        Task {
+                            await appModel.fetchRemoteBranchesForCurrentLocalProject()
+                        }
+                    } label: {
+                        if appModel.isFetchingLocalRemoteBranches {
+                            HStack(spacing: 5) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("拉取中")
+                            }
+                        } else {
+                            Label("拉取远端", systemImage: "icloud.and.arrow.down")
+                        }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .disabled(appModel.isFetchingLocalRemoteBranches || appModel.currentLocalMergeProject == nil)
+                    .help("从 origin 拉取最新远端分支列表（git fetch origin --prune）")
+
                     if let current = appModel.currentLocalMergeProject?.currentBranch, !current.isEmpty {
                         Button {
                             appModel.selectCurrentHeadAsLocalSourceBranch()
@@ -254,15 +283,21 @@ struct BranchSyncView: View {
                 }
 
                 // 快速分支胶囊列表
-                if !appModel.filteredLocalBranches.isEmpty {
+                if !appModel.filteredLocalSourceBranchOptions.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("候选分支")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text("候选分支")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text("(\(appModel.filteredLocalSourceBranchOptions.count))")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                ForEach(Array(appModel.filteredLocalBranches.prefix(12)), id: \.self) { branch in
+                                ForEach(Array(appModel.filteredLocalSourceBranchOptions.prefix(20))) { option in
+                                    let branch = option.name
                                     let isSelected = appModel.localOperationSourceBranch == branch
                                     let isCurrentHead = appModel.currentLocalMergeProject?.currentBranch == branch
 
@@ -274,9 +309,18 @@ struct BranchSyncView: View {
                                                 Circle()
                                                     .fill(Color.green)
                                                     .frame(width: 6, height: 6)
+                                            } else if option.isRemoteOnly {
+                                                Image(systemName: "icloud")
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(isSelected ? Color.accentColor : Color.teal)
                                             }
                                             Text(branch)
                                                 .font(.system(size: 11, design: .monospaced))
+                                            if option.isRemoteOnly {
+                                                Text("远端")
+                                                    .font(.system(size: 9.5, weight: .medium))
+                                                    .foregroundStyle(isSelected ? Color.accentColor : Color.teal)
+                                            }
                                         }
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 4)
@@ -285,7 +329,10 @@ struct BranchSyncView: View {
                                         .clipShape(RoundedRectangle(cornerRadius: 5))
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 5)
-                                                .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.2), lineWidth: isSelected ? 1 : 0.5)
+                                                .stroke(
+                                                    isSelected ? Color.accentColor : (option.isRemoteOnly ? Color.teal.opacity(0.35) : Color.secondary.opacity(0.2)),
+                                                    lineWidth: isSelected ? 1 : 0.5
+                                                )
                                         )
                                     }
                                     .buttonStyle(.plain)
@@ -296,18 +343,29 @@ struct BranchSyncView: View {
                     }
                 }
 
-                if appModel.filteredLocalBranches.isEmpty {
-                    Text("当前项目没有匹配的本地分支。")
+                if appModel.pickerLocalSourceBranchOptions.isEmpty {
+                    Text("当前项目没有匹配的本地或远端分支，可点击「拉取远端」同步最新远端分支。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
                     Picker("源分支精确选择", selection: localOperationSourceBranchBinding) {
-                        ForEach(appModel.filteredLocalBranches, id: \.self) { branch in
-                            Text(branch).tag(branch)
+                        ForEach(appModel.pickerLocalSourceBranchOptions) { option in
+                            Text(option.label).tag(option.name)
                         }
                     }
                     .pickerStyle(.menu)
                     .controlSize(.small)
+
+                    if let selectedOption = appModel.selectedLocalSourceBranchOption, selectedOption.isRemoteOnly {
+                        HStack(spacing: 6) {
+                            Image(systemName: "icloud")
+                                .font(.caption2)
+                                .foregroundStyle(.teal)
+                            Text("该分支尚未在本地检出，将直接使用远端跟踪分支 origin/\(selectedOption.name) 合并。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
         }

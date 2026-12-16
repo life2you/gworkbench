@@ -73,19 +73,19 @@ cat > "$RELEASE_NOTES_FILE" <<'RELEASE_NOTES_EOF'
 
 ## English
 
-- **Feature: Auto-Rename Terminal Tabs & Multi-Tab Integration**
-  - **Dynamic Tab Titles**: Opening a terminal now automatically names the tab after the worktree's description. For mainline branches or worktrees without descriptions, it uses the project repository name. Includes a configurable toggle in Preferences.
-  - **Ghostty Native Multi-Tab Integration**: Leverages Ghostty's surface configuration to append new tabs in existing windows without spawning extra instances. Fixes UTF-8 character encoding (no more garbled Chinese titles), ensures direct directory navigation, and automates command execution with native enter key events.
-  - **Otty Dedicated Support**: Utilizes `otty-cli tab new` and tab rename to reuse existing windows, seamlessly navigate to the worktree path, and lock custom titles against zsh prompt resets.
-  - **Unified Dispatcher**: Consolidated terminal invocation paths across Preferences, Worktree lists, and script runners, completely eliminating accidental fallback launches of Apple Terminal.
+- **Feature & Fix: Remote Source Branch Search, Fetch & Checkout-Free Merge in Branch Sync**
+  - **Unified Local & Remote Source Branch Discovery**: Merged `localBranches` and `remoteBranches` in Branch Sync ("Merge to All Targets" / "Custom Targets") with clear `本地` (local), `本地/远端` (local & remote), and `远端` (remote-only) badges so remote branches never checked out locally are immediately searchable and selectable.
+  - **One-Click Remote Branch Fetch**: Added a **Fetch Remote (`拉取远端`)** button in the Source Branch card (`git fetch origin --prune`) to sync the latest remote branches and clean up deleted ones without rescanning all workspaces.
+  - **Checkout-Free Remote Merge Execution**: Updated `BranchSyncService` and `GitCliService` to automatically resolve un-checked-out source branches to `origin/<branch>` (refreshing the remote ref before merging), enabling both interactive multi-target merging and target branch creation directly from remote refs without polluting local branches.
+  - **UI & Inspector Clarity**: Updated pipeline summary, preview commands, and inspector repository metadata to reflect remote branch counts and `origin/<branch>` merge refs.
 
 ## 简体中文
 
-- **新增：终端打开自动修改 Tab 标题与多终端原生多标签页支持**
-  - **智能 Tab 命名规则**：在工作树或本地仓库点击「终端打开」时，有功能描述的工作树自动以描述作为 Tab 名称；主仓库或未填写描述时自动使用仓库名。偏好设置中提供「自动修改终端 Tab 标题」开关（默认开启）。
-  - **Ghostty 专属深度适配**：支持在已有 Ghostty 窗口末尾直接追加新 Tab 并自动激活；采用 UTF-8 管道彻底解决中文与特殊字符标题乱码问题；基于原生 surface configuration 直达工作树目录，并通过原生按键驱动执行脚本与 Enter 事件。
-  - **Otty 专属深度适配**：支持在已有 Otty 窗口末尾追加新 Tab，并通过 tab rename 机制持久锁定 Tab 标题，防止被 Zsh prompt 钩子覆盖；工作目录精准定位至目标工作树物理路径。
-  - **统一终端调度器**：重构并统一了偏好设置测试、工作树终端打开、仓库项目终端打开及脚本执行的调用管道，彻底杜绝误拉起系统自带 Terminal 的问题。
+- **新增与修复：分支同步支持搜索、拉取与免本地检出合并仅远端源分支**
+  - **本地与远端源分支统一检索**：在分支同步的「合并到全部目标 / 自定义目标」源分支选择器中合并展示本地与远端分支，明确标注 `本地`、`本地/远端`、`远端` 来源标签，未在本地 `checkout` 过的远端分支也可直接搜索和选中。
+  - **一键拉取最新远端分支**：在「1. 源分支」卡片新增「拉取远端」按钮（执行 `git fetch origin --prune`），无需重新扫描整个工作区即可同步最新远端分支并清理已删除分支。
+  - **免本地检出直接合并远端分支**：重构 `BranchSyncService` 与 `GitCliService` 的源分支引用解析逻辑，选中仅远端分支时自动刷新并解析为 `origin/<branch>`，支持直接合并到已有目标分支或基于远端引用创建新目标分支，不污染本地分支列表。
+  - **链路预览与详情完善**：同步链路预览、执行命令日志与右侧仓库信息面板新增远端分支数量与 `origin/<branch>` 引用标识。
 RELEASE_NOTES_EOF
 
 # Substitute version placeholder safely without shell expansion of note content

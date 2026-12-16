@@ -66,6 +66,7 @@ struct BranchSyncDetailView: View {
                     InspectorKeyValueRow(label: "当前分支", value: project.currentBranch, isMonospaced: true)
                 }
                 InspectorKeyValueRow(label: "本地分支", value: "\(project.localBranches.count) 个")
+                InspectorKeyValueRow(label: "远端分支", value: "\(project.remoteBranches.count) 个")
                 InspectorKeyValueRow(label: "同步模式", value: appModel.localOperationMode.rawValue)
             }
         }

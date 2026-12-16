@@ -156,7 +156,7 @@ enum LocalBranchOperationMode: String, CaseIterable, Identifiable, Hashable, Sen
         case .syncEnvironments:
             return "依次检查并更新本地对应环境分支（如 dev / test / staging），拉取最新远端代码，并合并到对应的集成目标分支后自动推送。"
         case .mergeAll:
-            return "选择指定的本地源分支，自动依次检出所有集成目标分支，合并当前源分支并全部自动推送到远端仓库。"
+            return "选择指定的本地或远端源分支，自动依次检出所有集成目标分支，合并当前源分支并全部自动推送到远端仓库。"
         case .mergeCustom:
             return "灵活勾选本次要参与合并的目标分支（支持单个特定目标或多个目标组合），精准完成特定环境代码合流。"
         }
@@ -191,6 +191,55 @@ struct ExistingWorktreeBranchOption: Identifiable, Hashable, Sendable {
             return "\(name) · 远端"
         case .localAndRemote:
             return "\(name) · 本地/远端"
+        }
+    }
+}
+
+struct LocalSourceBranchOption: Identifiable, Hashable, Sendable {
+    let name: String
+    let source: ExistingWorktreeBranchSource
+
+    var id: String { name }
+    var isRemoteOnly: Bool { source == .remoteOnly }
+
+    var label: String {
+        switch source {
+        case .local:
+            return "\(name) · 本地"
+        case .remoteOnly:
+            return "\(name) · 远端"
+        case .localAndRemote:
+            return "\(name) · 本地/远端"
+        }
+    }
+
+    /// 合并本地分支与远端分支（本地分支保持原有排序在前，仅远端分支按原有排序追加在后）
+    static func buildOptions(localBranches: [String], remoteBranches: [String]) -> [LocalSourceBranchOption] {
+        let localSet = Set(localBranches)
+        let remoteSet = Set(remoteBranches)
+
+        var seen = Set<String>()
+        var orderedNames: [String] = []
+        for branch in localBranches where seen.insert(branch).inserted {
+            orderedNames.append(branch)
+        }
+        for branch in remoteBranches where !localSet.contains(branch) && seen.insert(branch).inserted {
+            orderedNames.append(branch)
+        }
+
+        return orderedNames.map { name in
+            let source: ExistingWorktreeBranchSource
+            switch (localSet.contains(name), remoteSet.contains(name)) {
+            case (true, true):
+                source = .localAndRemote
+            case (true, false):
+                source = .local
+            case (false, true):
+                source = .remoteOnly
+            default:
+                source = .local
+            }
+            return LocalSourceBranchOption(name: name, source: source)
         }
     }
 }
@@ -458,6 +507,7 @@ final class AppModel {
     var localOperationSourceBranch = ""
     var localOperationSingleTarget = ""
     var localOperationCustomTargets = Set<String>()
+    var isFetchingLocalRemoteBranches = false
 
     var scannedTerminals: [InstalledTerminalApp] = []
     var scannedIDEs: [InstalledIDEApp] = []
@@ -1523,15 +1573,36 @@ final class AppModel {
         !mrOperation.isRunning && !selectedBatchApproveMRs.isEmpty
     }
 
-    var filteredLocalBranches: [String] {
+    var availableLocalSourceBranchOptions: [LocalSourceBranchOption] {
         guard let project = currentLocalMergeProject else { return [] }
-        let filtered = project.localBranches.filter {
-            localBranchSearchText.isEmpty || $0.localizedCaseInsensitiveContains(localBranchSearchText)
+        return LocalSourceBranchOption.buildOptions(
+            localBranches: project.localBranches,
+            remoteBranches: project.remoteBranches
+        )
+    }
+
+    var filteredLocalSourceBranchOptions: [LocalSourceBranchOption] {
+        let all = availableLocalSourceBranchOptions
+        let keyword = localBranchSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return all }
+        return all.filter { $0.name.localizedCaseInsensitiveContains(keyword) }
+    }
+
+    var pickerLocalSourceBranchOptions: [LocalSourceBranchOption] {
+        let matched = filteredLocalSourceBranchOptions
+        guard let selected = availableLocalSourceBranchOptions.first(where: { $0.name == localOperationSourceBranch }),
+              !matched.contains(where: { $0.name == selected.name }) else {
+            return matched
         }
-        if filtered.isEmpty, !localBranchSearchText.isEmpty, project.localBranches.contains(localOperationSourceBranch) {
-            return [localOperationSourceBranch]
-        }
-        return filtered
+        return [selected] + matched
+    }
+
+    var selectedLocalSourceBranchOption: LocalSourceBranchOption? {
+        availableLocalSourceBranchOptions.first(where: { $0.name == localOperationSourceBranch })
+    }
+
+    var filteredLocalBranches: [String] {
+        filteredLocalSourceBranchOptions.map(\.name)
     }
 
     var localTargetOptions: [LocalBranchTargetOption] {
@@ -1568,7 +1639,15 @@ final class AppModel {
         ]
 
         if localOperationMode.requiresSourceBranch {
-            lines.append("源分支: \(localOperationSourceBranch.nonEmpty ?? "未选择")")
+            let sourceDesc: String
+            if let nonEmpty = localOperationSourceBranch.nonEmpty {
+                sourceDesc = selectedLocalSourceBranchOption?.isRemoteOnly == true
+                    ? "\(nonEmpty) (远端 origin/\(nonEmpty))"
+                    : nonEmpty
+            } else {
+                sourceDesc = "未选择"
+            }
+            lines.append("源分支: \(sourceDesc)")
             lines.append("目标分支数: \(resolvedLocalOperationTargets.count)")
             lines.append("")
         }
@@ -1581,9 +1660,12 @@ final class AppModel {
                 lines.append("- 同步到合并分支 `\(option.targetBranch)` 并 push")
             }
         case .mergeAll, .mergeCustom:
+            let mergeRef = selectedLocalSourceBranchOption?.isRemoteOnly == true
+                ? "origin/\(localOperationSourceBranch)"
+                : localOperationSourceBranch
             for target in resolvedLocalOperationTargets {
                 lines.append("- checkout `\(target)`")
-                lines.append("- merge `\(localOperationSourceBranch)` 到 `\(target)`")
+                lines.append("- merge `\(mergeRef)` 到 `\(target)`")
                 lines.append("- push `\(target)`")
             }
         }
@@ -2255,8 +2337,33 @@ final class AppModel {
     func selectCurrentHeadAsLocalSourceBranch() {
         if let current = currentLocalMergeProject?.currentBranch, !current.isEmpty {
             localOperationSourceBranch = current
-        } else if let first = currentLocalMergeProject?.localBranches.first {
+        } else if let first = availableLocalSourceBranchOptions.first?.name {
             localOperationSourceBranch = first
+        }
+    }
+
+    func fetchRemoteBranchesForCurrentLocalProject() async {
+        guard let project = currentLocalMergeProject, !isFetchingLocalRemoteBranches else { return }
+        isFetchingLocalRemoteBranches = true
+        defer { isFetchingLocalRemoteBranches = false }
+
+        let projectPath = project.path
+        let displayName = project.displayName
+        appendLocalOperationLog("正在拉取远端分支: \(displayName) (git fetch origin --prune)...")
+
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try GitCliService().fetch(projectPath: projectPath, remote: "origin", prune: true)
+            }.value
+            await refreshSingleLocalMergeProjectBranchState(projectPath: projectPath, allowEmptyUpdate: true)
+            if let refreshed = localMergeProjects.first(where: { $0.path == projectPath }) {
+                appendLocalOperationLog("✅ 已同步远端分支 [\(displayName)]: 本地 \(refreshed.localBranches.count) 个，远端 \(refreshed.remoteBranches.count) 个")
+            } else {
+                appendLocalOperationLog("✅ 已拉取远端分支: \(displayName)")
+            }
+            syncLocalOperationDefaults(resetSourceBranch: false)
+        } catch {
+            appendLocalOperationLog("❌ 拉取远端分支失败 [\(displayName)]: \(error.localizedDescription)")
         }
     }
 
@@ -2388,7 +2495,7 @@ final class AppModel {
     }
 
     func syncLocalOperationDefaults(resetSourceBranch: Bool) {
-        let branches = currentLocalMergeProject?.localBranches ?? []
+        let branches = availableLocalSourceBranchOptions.map(\.name)
         let targets = localTargetOptions.map(\.targetBranch)
 
         if resetSourceBranch || localOperationSourceBranch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !branches.contains(localOperationSourceBranch) {
@@ -3599,18 +3706,30 @@ final class AppModel {
         activeSyncSession = nil
     }
 
-    private func refreshSingleLocalMergeProjectBranchState(projectPath: String) async {
-        let updated = await Task.detached(priority: .userInitiated) { () -> (String, [String], [String])? in
+    private func refreshSingleLocalMergeProjectBranchState(projectPath: String, allowEmptyUpdate: Bool = false) async {
+        let updated = await Task.detached(priority: .userInitiated) { () -> (String, [String]?, [String]?)? in
             let cli = GitCliService()
             guard let current = try? cli.currentLocalBranch(projectPath: projectPath) else { return nil }
-            let locals = (try? cli.localBranches(projectPath: projectPath)) ?? []
-            let remotes = (try? cli.remoteBranches(projectPath: projectPath)) ?? []
+            let locals = try? cli.localBranches(projectPath: projectPath)
+            let remotes = try? cli.remoteBranches(projectPath: projectPath)
             return (current, locals, remotes)
         }.value
 
         guard let (current, locals, remotes) = updated else { return }
         if let idx = localMergeProjects.firstIndex(where: { $0.path == projectPath }) {
             let old = localMergeProjects[idx]
+            let nextRemotes: [String]
+            if let remotes {
+                nextRemotes = (remotes.isEmpty && !allowEmptyUpdate) ? old.remoteBranches : remotes
+            } else {
+                nextRemotes = old.remoteBranches
+            }
+            let nextLocals: [String]
+            if let locals {
+                nextLocals = (locals.isEmpty && !allowEmptyUpdate) ? old.localBranches : locals
+            } else {
+                nextLocals = old.localBranches
+            }
             localMergeProjects[idx] = MergeProject(
                 id: old.id,
                 name: old.name,
@@ -3621,8 +3740,8 @@ final class AppModel {
                 gitLabProjectID: old.gitLabProjectID,
                 githubRepoSlug: old.githubRepoSlug,
                 branchMappings: old.branchMappings,
-                remoteBranches: remotes.isEmpty ? old.remoteBranches : remotes,
-                localBranches: locals.isEmpty ? old.localBranches : locals,
+                remoteBranches: nextRemotes,
+                localBranches: nextLocals,
                 remoteURL: old.remoteURL,
                 platform: old.platform
             )

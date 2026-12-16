@@ -863,4 +863,160 @@ struct GWorkbenchTests {
         #expect(resolved.hasSuffix("..."))
         #expect(resolved.count <= 45)
     }
+
+    @Test("Branch sync source options include un-checked-out remote branches and retain remote selection")
+    @MainActor
+    func branchSyncSourceIncludesRemoteBranches() {
+        let options = LocalSourceBranchOption.buildOptions(
+            localBranches: ["main", "feat/local-only"],
+            remoteBranches: ["main", "feat/remote-untracked", "hotfix/remote-only"]
+        )
+        #expect(options.map(\.name) == ["main", "feat/local-only", "feat/remote-untracked", "hotfix/remote-only"])
+        #expect(options[0].source == .localAndRemote)
+        #expect(options[1].source == .local)
+        #expect(options[2].source == .remoteOnly)
+        #expect(options[3].source == .remoteOnly)
+
+        let appModel = AppModel()
+        let project = MergeProject(
+            id: "demo",
+            name: "demo",
+            displayName: "demo",
+            path: "/tmp/demo",
+            sourceRoot: "/tmp",
+            currentBranch: "main",
+            gitLabProjectID: nil,
+            branchMappings: [],
+            remoteBranches: ["main", "feat/remote-untracked", "hotfix/remote-only"],
+            localBranches: ["main", "feat/local-only"],
+            platform: .gitlab
+        )
+        let cfg = MergeWorkflowConfig(
+            configPath: "",
+            host: "",
+            token: "",
+            rootDirs: ["/tmp"],
+            mergeBranchMiddle: "sync",
+            envBranches: ["test"],
+            branchMap: [:],
+            protectedTargets: [],
+            mainlineBranches: ["main"],
+            autoMergeDelaySeconds: 0,
+            autoMergeRetryCount: 0
+        )
+        appModel.localMergeContext = LocalMergeContext(config: cfg, projects: [project])
+        appModel.localMergeProjects = [project]
+        appModel.selectedLocalProjectID = project.id
+
+        appModel.localBranchSearchText = "remote-untracked"
+        #expect(appModel.filteredLocalSourceBranchOptions.map(\.name) == ["feat/remote-untracked"])
+        #expect(appModel.filteredLocalBranches == ["feat/remote-untracked"])
+
+        appModel.localOperationSourceBranch = "feat/remote-untracked"
+        appModel.setLocalOperationMode(.mergeCustom)
+        #expect(appModel.localOperationSourceBranch == "feat/remote-untracked")
+        #expect(appModel.selectedLocalSourceBranchOption?.isRemoteOnly == true)
+
+        // 搜索其他关键字时，Picker 列表仍保留当前选中的远端分支以避免选中态丢失
+        appModel.localBranchSearchText = "hotfix"
+        #expect(appModel.filteredLocalSourceBranchOptions.map(\.name) == ["hotfix/remote-only"])
+        #expect(appModel.pickerLocalSourceBranchOptions.map(\.name) == ["feat/remote-untracked", "hotfix/remote-only"])
+    }
+
+    @Test("BranchSyncService merges remote-only source branch without local checkout")
+    func branchSyncMergesRemoteOnlySourceBranch() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let remoteRepo = root.appendingPathComponent("remote.git", isDirectory: true)
+        let seedRepo = root.appendingPathComponent("seed", isDirectory: true)
+        let localRepo = root.appendingPathComponent("demo", isDirectory: true)
+
+        _ = try ProcessRunner.runGit(arguments: ["init", "--bare", remoteRepo.path])
+        _ = try ProcessRunner.runGit(arguments: ["clone", remoteRepo.path, seedRepo.path])
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "config", "user.name", "Seed User"])
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "config", "user.email", "seed@example.com"])
+
+        try "base\n".write(to: seedRepo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "add", "README.md"])
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "commit", "-m", "init"])
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "branch", "-M", "main"])
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "push", "-u", "origin", "main"])
+
+        // 在远端创建 test_sync 目标分支
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "checkout", "-b", "test_sync"])
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "push", "-u", "origin", "test_sync"])
+
+        // 先克隆 localRepo，此时 localRepo 本地只有 main
+        _ = try ProcessRunner.runGit(arguments: ["clone", remoteRepo.path, localRepo.path])
+        _ = try ProcessRunner.runGit(arguments: ["-C", localRepo.path, "config", "user.name", "Local User"])
+        _ = try ProcessRunner.runGit(arguments: ["-C", localRepo.path, "config", "user.email", "local@example.com"])
+
+        // seedRepo 再推送一个 localRepo 从未本地检出过的远端新分支 feat/remote-only
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "checkout", "-b", "feat/remote-only", "main"])
+        try "remote feature\n".write(to: seedRepo.appendingPathComponent("remote_feat.txt"), atomically: true, encoding: .utf8)
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "add", "remote_feat.txt"])
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "commit", "-m", "remote feat"])
+        _ = try ProcessRunner.runGit(arguments: ["-C", seedRepo.path, "push", "-u", "origin", "feat/remote-only"])
+
+        let gitCli = GitCliService()
+        let syncService = BranchSyncService(gitCli: gitCli)
+
+        // 先 fetch 让本地感知远端分支，但不在本地 checkout feat/remote-only
+        try gitCli.fetch(projectPath: localRepo.path, remote: "origin", prune: true)
+        #expect(try gitCli.localBranchExists(projectPath: localRepo.path, branch: "feat/remote-only") == false)
+        #expect(try gitCli.remoteBranches(projectPath: localRepo.path).contains("feat/remote-only") == true)
+
+        // 1. 交互式合并到已存在远端目标分支 test_sync
+        let interactiveResult = try syncService.syncToMergeBranchInteractive(
+            projectPath: localRepo.path,
+            sourceBranch: "feat/remote-only",
+            mergeBranch: "test_sync"
+        )
+        guard case .success = interactiveResult else {
+            Issue.record("预期远端分支合并成功，实际返回: \(interactiveResult)")
+            return
+        }
+        #expect(try gitCli.localBranchExists(projectPath: localRepo.path, branch: "feat/remote-only") == false)
+
+        // 2. 合并到尚不存在的目标分支 stage_sync（应直接基于 origin/feat/remote-only 创建并推送）
+        let project = MergeProject(
+            id: "demo",
+            name: "demo",
+            displayName: "demo",
+            path: localRepo.path,
+            sourceRoot: root.path,
+            currentBranch: "main",
+            gitLabProjectID: nil,
+            branchMappings: [],
+            remoteBranches: ["main", "test_sync", "feat/remote-only"],
+            localBranches: ["main", "test_sync"],
+            platform: .gitlab
+        )
+        let cfg = MergeWorkflowConfig(
+            configPath: "",
+            host: "",
+            token: "",
+            rootDirs: [root.path],
+            mergeBranchMiddle: "sync",
+            envBranches: ["stage"],
+            branchMap: [:],
+            protectedTargets: [],
+            mainlineBranches: ["main"],
+            autoMergeDelaySeconds: 0,
+            autoMergeRetryCount: 0
+        )
+        let results = try syncService.mergeToTargetsWithProgress(
+            project: project,
+            config: cfg,
+            sourceBranch: "feat/remote-only",
+            targets: ["stage_sync"]
+        ) { _ in }
+        #expect(results.count == 1)
+        #expect(results[0].success == true)
+        #expect(try gitCli.remoteBranchExists(projectPath: localRepo.path, branch: "stage_sync") == true)
+        #expect(try gitCli.currentLocalBranch(projectPath: localRepo.path) == "main")
+    }
 }

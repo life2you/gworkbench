@@ -291,9 +291,7 @@ final class BranchSyncService: Sendable {
             throw WorkbenchError.message("未选择目标分支")
         }
 
-        guard try gitCli.localBranchExists(projectPath: project.path, branch: sourceBranch) else {
-            throw WorkbenchError.message("源分支不存在: \(sourceBranch)")
-        }
+        let sourceRef = try resolveMergeSourceRef(projectPath: project.path, sourceBranch: sourceBranch)
 
         let hasMainline = !config.mainlineBranches.filterNonEmpty().isEmpty
         let totalSteps = targets.count + (hasMainline ? 1 : 0)
@@ -307,7 +305,12 @@ final class BranchSyncService: Sendable {
             ))
 
             do {
-                let message = try syncToMergeBranch(projectPath: project.path, sourceBranch: sourceBranch, mergeBranch: target)
+                let message = try syncResolvedRefToMergeBranch(
+                    projectPath: project.path,
+                    sourceDisplayName: sourceBranch,
+                    sourceRef: sourceRef,
+                    mergeBranch: target
+                )
                 results.append(.init(
                     sourceBranch: sourceBranch,
                     targetBranch: target,
@@ -392,43 +395,96 @@ final class BranchSyncService: Sendable {
         try gitCli.pull(projectPath: projectPath, remote: "origin", branch: branch)
     }
 
+    /// 解析用于合并的源分支 Git 引用：优先使用本地分支，本地未检出时自动使用远端跟踪分支 `origin/<branch>`
+    func resolveMergeSourceRef(
+        projectPath: String,
+        sourceBranch: String,
+        fetchRemoteIfNeeded: Bool = true
+    ) throws -> String {
+        let trimmed = sourceBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw WorkbenchError.message("源分支不能为空")
+        }
+
+        if trimmed.hasPrefix("origin/") {
+            let bareBranch = String(trimmed.dropFirst("origin/".count))
+            if fetchRemoteIfNeeded {
+                try? gitCli.fetchBranch(projectPath: projectPath, remote: "origin", branch: bareBranch)
+            }
+            if try gitCli.remoteBranchExists(projectPath: projectPath, branch: bareBranch) {
+                return "origin/\(bareBranch)"
+            }
+            throw WorkbenchError.message("远端源分支不存在: \(trimmed)")
+        }
+
+        if try gitCli.localBranchExists(projectPath: projectPath, branch: trimmed) {
+            return trimmed
+        }
+
+        if fetchRemoteIfNeeded {
+            try? gitCli.fetchBranch(projectPath: projectPath, remote: "origin", branch: trimmed)
+        }
+        if try gitCli.remoteBranchExists(projectPath: projectPath, branch: trimmed) {
+            return "origin/\(trimmed)"
+        }
+
+        throw WorkbenchError.message("源分支不存在（本地与远端均未找到）: \(trimmed)")
+    }
+
     func syncToMergeBranch(projectPath: String, sourceBranch: String, mergeBranch: String) throws -> String {
+        let sourceRef = try resolveMergeSourceRef(projectPath: projectPath, sourceBranch: sourceBranch)
+        return try syncResolvedRefToMergeBranch(
+            projectPath: projectPath,
+            sourceDisplayName: sourceBranch,
+            sourceRef: sourceRef,
+            mergeBranch: mergeBranch
+        )
+    }
+
+    private func syncResolvedRefToMergeBranch(
+        projectPath: String,
+        sourceDisplayName: String,
+        sourceRef: String,
+        mergeBranch: String
+    ) throws -> String {
         if try gitCli.localBranchExists(projectPath: projectPath, branch: mergeBranch) {
             try gitCli.checkoutBranch(projectPath: projectPath, branch: mergeBranch)
         } else if try gitCli.remoteBranchExists(projectPath: projectPath, branch: mergeBranch) {
             try gitCli.checkoutNewBranch(projectPath: projectPath, branch: mergeBranch, from: "origin/\(mergeBranch)")
         } else {
-            try gitCli.checkoutNewBranch(projectPath: projectPath, branch: mergeBranch, from: sourceBranch)
+            try gitCli.checkoutNewBranch(projectPath: projectPath, branch: mergeBranch, from: sourceRef)
             try gitCli.push(projectPath: projectPath, remote: "origin", branch: mergeBranch)
             return "创建并推送新分支: \(mergeBranch)"
         }
 
-        switch try gitCli.mergeBranch(projectPath: projectPath, sourceBranch: sourceBranch) {
+        switch try gitCli.mergeBranch(projectPath: projectPath, sourceBranch: sourceRef) {
         case .success:
             try gitCli.push(projectPath: projectPath, remote: "origin", branch: mergeBranch)
-            return "同步完成: \(sourceBranch) -> \(mergeBranch)"
+            return "同步完成: \(sourceDisplayName) -> \(mergeBranch)"
         case .alreadyUpToDate:
-            return "已是最新: \(sourceBranch) -> \(mergeBranch)"
+            return "已是最新: \(sourceDisplayName) -> \(mergeBranch)"
         case .conflict(let files):
             let fileList = files.isEmpty ? "（无法获取冲突文件）" : files.joined(separator: ", ")
-            throw WorkbenchError.message("合并冲突已自动中止: \(sourceBranch) -> \(mergeBranch)，冲突文件: \(fileList)")
+            throw WorkbenchError.message("合并冲突已自动中止: \(sourceDisplayName) -> \(mergeBranch)，冲突文件: \(fileList)")
         }
     }
 
     /// 交互式单步同步目标分支：发生冲突时不中止，返回 `.conflict(files)` 留给上层处理
     func syncToMergeBranchInteractive(projectPath: String, sourceBranch: String, mergeBranch: String) throws -> GitMergeExecutionResult {
+        let sourceRef = try resolveMergeSourceRef(projectPath: projectPath, sourceBranch: sourceBranch)
+
         if try gitCli.localBranchExists(projectPath: projectPath, branch: mergeBranch) {
             try gitCli.checkoutBranch(projectPath: projectPath, branch: mergeBranch)
             try? gitCli.pull(projectPath: projectPath, remote: "origin", branch: mergeBranch)
         } else if try gitCli.remoteBranchExists(projectPath: projectPath, branch: mergeBranch) {
             try gitCli.checkoutNewBranch(projectPath: projectPath, branch: mergeBranch, from: "origin/\(mergeBranch)")
         } else {
-            try gitCli.checkoutNewBranch(projectPath: projectPath, branch: mergeBranch, from: sourceBranch)
+            try gitCli.checkoutNewBranch(projectPath: projectPath, branch: mergeBranch, from: sourceRef)
             try gitCli.push(projectPath: projectPath, remote: "origin", branch: mergeBranch)
             return .success
         }
 
-        let result = try gitCli.mergeBranchInteractive(projectPath: projectPath, sourceBranch: sourceBranch)
+        let result = try gitCli.mergeBranchInteractive(projectPath: projectPath, sourceBranch: sourceRef)
         if case .success = result {
             try gitCli.push(projectPath: projectPath, remote: "origin", branch: mergeBranch)
         }

@@ -605,11 +605,16 @@ final class GitCliService: Sendable {
             ]
         ).stdout
 
-        let branches = output
+        let branches: [String] = output
             .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .map { $0.replacingOccurrences(of: "origin/", with: "") }
-            .filter { !$0.isEmpty && $0 != "HEAD" }
+            .compactMap { rawLine in
+                let trimmed = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+                let stripped = trimmed.hasPrefix("origin/") ? String(trimmed.dropFirst("origin/".count)) : trimmed
+                guard !stripped.isEmpty, stripped != "HEAD", stripped != "origin" else {
+                    return nil
+                }
+                return stripped
+            }
 
         return Array(NSOrderedSet(array: branches)) as? [String] ?? branches
     }
@@ -1118,8 +1123,20 @@ final class GitCliService: Sendable {
         return try ProcessRunner.runGit(arguments: arguments)
     }
 
-    func fetch(projectPath: String, remote: String = "origin") throws {
-        _ = try runNetworkGit(path: projectPath, arguments: ["-C", projectPath, "fetch", remote])
+    func fetch(projectPath: String, remote: String = "origin", prune: Bool = false) throws {
+        var args = ["-C", projectPath, "fetch"]
+        if prune {
+            args.append("--prune")
+        }
+        args.append(remote)
+        _ = try runNetworkGit(path: projectPath, arguments: args)
+    }
+
+    func fetchBranch(projectPath: String, remote: String = "origin", branch: String) throws {
+        let prefix = "\(remote)/"
+        let cleanBranch = branch.hasPrefix(prefix) ? String(branch.dropFirst(prefix.count)) : branch
+        let refspec = "+refs/heads/\(cleanBranch):refs/remotes/\(remote)/\(cleanBranch)"
+        _ = try runNetworkGit(path: projectPath, arguments: ["-C", projectPath, "fetch", remote, refspec])
     }
 
     func pull(projectPath: String, remote: String = "origin", branch: String) throws {
